@@ -39,7 +39,7 @@ impl<T: Transport> DaemonClient<T> {
         parse("/fee", answer)
     }
 
-    /// `/getwalletsyncdata` (`Nigel::getWalletSyncData`): up to 100 blocks after the first
+    /// `/getwalletsyncdata` (`Nigel::getWalletSyncData`): up to `block_count` blocks after the first
     /// checkpoint on the node's main chain, from `start_height` / `start_timestamp` on. Sends
     /// `blockHashCheckpoints`, `startHeight`, `startTimestamp` and, when set, `blockCount`.
     /// [`DaemonError::Status`] with `"Failed to perform query"` when no checkpoint is on the

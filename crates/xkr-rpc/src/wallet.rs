@@ -1,15 +1,25 @@
 //! Wallet sync responses (`Core::getWalletSyncData`, `Core::getGlobalIndexesForRange`) in the
 //! exact JSON shape of the C++ `wallet_types::WalletBlockInfo` serializers in `rpc_server.cpp`.
 
-use serde_json::{Value, json};
+use serde::{Serialize, Serializer};
 use xkr_chain::Chain;
 use xkr_serialization::{decode_block, decode_transaction_prefix, transaction_hash};
-use xkr_types::{Block, Hash, TransactionPrefix, TxInput};
+use xkr_types::{Block, Hash, TxInput, TxOutput};
 
 use crate::handlers::{ApiError, top_index};
 
-/// `BLOCKS_SYNCHRONIZING_DEFAULT_COUNT`: most blocks per `/getwalletsyncdata` call.
-const WALLET_SYNC_MAX_BLOCKS: u64 = 100;
+/// `BLOCKS_SYNCHRONIZING_DEFAULT_COUNT`: blocks per `/getwalletsyncdata` call when the request
+/// has no `blockCount` (or 0), as a C++ node answers.
+const WALLET_SYNC_DEFAULT_BLOCKS: u64 = 100;
+
+/// Most blocks per `/getwalletsyncdata` call (a C++ node sends at most 100).
+const WALLET_SYNC_MAX_BLOCKS: u64 = 1000;
+
+/// Bytes of JSON after which a `/getwalletsyncdata` answer stops: the answer is the only
+/// buffer that grows with the block count (one block is decoded at a time), so this bounds the
+/// memory of a request. The block that passes it is still included (an answer always has at
+/// least one block); the wallet asks again from where the answer ends. 1000 blocks are 2-7 MB.
+const WALLET_SYNC_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// `Core::getPubKeyFromExtra` (`xkr_types::wallet_tx_public_key`): the fields are read in
 /// order, so the key is found whatever comes before it, also a payment id nonce
@@ -46,74 +56,120 @@ pub fn payment_id_from_extra(extra: &[u8]) -> String {
     String::new()
 }
 
-/// `[{ "key", "amount" }]` as C++; a version-2 tagged output (fork 14, `docs/tx-v2.md` §9)
-/// adds `"view_tag"` (two lowercase hex digits), so version-1 responses are unchanged and old
-/// wallets that ignore unknown fields keep working (they just scan without the fast path).
-fn outputs_json(prefix: &TransactionPrefix) -> Vec<Value> {
-    prefix
-        .outputs
-        .iter()
-        .map(|o| match o.view_tag() {
-            Some(tag) => json!({
-                "key": o.key().to_string(),
-                "amount": o.amount,
-                "view_tag": hex::encode([tag]),
-            }),
-            None => json!({ "key": o.key().to_string(), "amount": o.amount }),
-        })
-        .collect()
+// `/getwalletsyncdata` answers are written straight into bytes with these types instead of
+// being built as a `serde_json::Value` first: on a small node, building and dropping that tree
+// took more time than reading the blocks. Fields are listed in alphabetical order, the order a
+// `Value` map writes them in, so the bytes are the same as before (clients do not depend on it).
+
+/// A hash, key or view tag (at most 32 bytes) as a lowercase hex string.
+struct Hex<const N: usize>([u8; N]);
+
+impl<const N: usize> Serialize for Hex<N> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut buf = [0u8; 64];
+        let out = &mut buf[..N * 2];
+        hex::encode_to_slice(self.0, out).map_err(serde::ser::Error::custom)?;
+        s.serialize_str(std::str::from_utf8(out).map_err(serde::ser::Error::custom)?)
+    }
 }
 
-fn coinbase_json(block: &Block) -> Result<Value, ApiError> {
-    let p = &block.miner_tx.prefix;
-    Ok(json!({
-        "outputs": outputs_json(p),
-        "hash": transaction_hash(&block.miner_tx)?.to_string(),
-        "txPublicKey": hex::encode(pub_key_from_extra(&p.extra)),
-        "unlockTime": p.unlock_time,
-    }))
+/// One block of the answer.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncBlock<'a> {
+    block_hash: Hex<32>,
+    block_height: u64,
+    block_timestamp: u64,
+    #[serde(rename = "coinbaseTX")]
+    coinbase_tx: SyncCoinbase<'a>,
+    transactions: Vec<SyncTransaction<'a>>,
 }
 
-fn transaction_json(hash: &Hash, p: &TransactionPrefix) -> Value {
-    let inputs: Vec<Value> = p
-        .inputs
-        .iter()
-        .filter_map(|i| match i {
+/// The miner transaction of a block.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncCoinbase<'a> {
+    hash: Hex<32>,
+    outputs: SyncOutputs<'a>,
+    tx_public_key: Hex<32>,
+    unlock_time: u64,
+}
+
+/// Any other transaction of a block.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncTransaction<'a> {
+    hash: Hex<32>,
+    inputs: SyncInputs<'a>,
+    outputs: SyncOutputs<'a>,
+    #[serde(rename = "paymentID")]
+    payment_id: String,
+    tx_public_key: Hex<32>,
+    unlock_time: u64,
+}
+
+/// `[{ "amount", "k_image", "key_offsets" }]` of the key inputs (a coinbase input is left out).
+struct SyncInputs<'a>(&'a [TxInput]);
+
+impl Serialize for SyncInputs<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Input<'a> {
+            amount: u64,
+            k_image: Hex<32>,
+            key_offsets: &'a [u32],
+        }
+        s.collect_seq(self.0.iter().filter_map(|i| match i {
             TxInput::Key {
                 amount,
                 output_indexes,
                 key_image,
-            } => Some(json!({
-                "amount": amount,
-                "key_offsets": output_indexes,
-                "k_image": key_image.to_string(),
-            })),
+            } => Some(Input {
+                amount: *amount,
+                k_image: Hex(key_image.0),
+                key_offsets: output_indexes,
+            }),
             TxInput::Coinbase { .. } => None,
-        })
-        .collect();
-    json!({
-        "inputs": inputs,
-        "paymentID": payment_id_from_extra(&p.extra),
-        "outputs": outputs_json(p),
-        "hash": hash.to_string(),
-        "txPublicKey": hex::encode(pub_key_from_extra(&p.extra)),
-        "unlockTime": p.unlock_time,
-    })
+        }))
+    }
 }
 
-/// `Core::getWalletSyncData`. `None` = "Failed to perform query" (none of the checkpoint
-/// hashes is on the main chain).
+/// `[{ "amount", "key" }]` as C++; a version-2 tagged output (fork 14, `docs/tx-v2.md` §9)
+/// adds `"view_tag"` (two lowercase hex digits), so version-1 responses are unchanged and old
+/// wallets that ignore unknown fields keep working (they just scan without the fast path).
+struct SyncOutputs<'a>(&'a [TxOutput]);
+
+impl Serialize for SyncOutputs<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Output {
+            amount: u64,
+            key: Hex<32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            view_tag: Option<Hex<1>>,
+        }
+        s.collect_seq(self.0.iter().map(|o| Output {
+            amount: o.amount,
+            key: Hex(o.key().0),
+            view_tag: o.view_tag().map(|t| Hex([t])),
+        }))
+    }
+}
+
+/// `Core::getWalletSyncData`: the whole answer, `{"items":[...],"status":"OK"}`. `None` =
+/// "Failed to perform query" (none of the checkpoint hashes is on the main chain).
 pub fn wallet_sync_data(
     chain: &Chain,
     checkpoints: &[Hash],
     start_height: u64,
     start_timestamp: u64,
     block_count: u64,
-) -> Result<Option<Vec<Value>>, ApiError> {
+) -> Result<Option<Vec<u8>>, ApiError> {
+    const EMPTY: &[u8] = br#"{"items":[],"status":"OK"}"#;
     let reader = chain.reader()?;
     let current = top_index(&reader)?;
     let count = match block_count.min(WALLET_SYNC_MAX_BLOCKS) {
-        0 => WALLET_SYNC_MAX_BLOCKS,
+        0 => WALLET_SYNC_DEFAULT_BLOCKS,
         n => n,
     };
 
@@ -124,7 +180,7 @@ pub fn wallet_sync_data(
         match reader.height_by_timestamp(start_timestamp - start_timestamp % 86_400)? {
             Some(h) => h,
             // Not synced that far yet: nothing to return.
-            None => return Ok(Some(Vec::new())),
+            None => return Ok(Some(EMPTY.to_vec())),
         }
     };
     let first_height = if start_height == 0 {
@@ -149,12 +205,16 @@ pub fn wallet_sync_data(
     }
     let start = (if last_known == 0 { 0 } else { last_known + 1 }).max(first_height);
     if current < start {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(EMPTY.to_vec()));
     }
     let end = count.min(current - start + 1) + start;
 
-    let mut items = Vec::with_capacity((end - start) as usize);
+    let mut out = Vec::with_capacity(64 * 1024);
+    out.extend_from_slice(br#"{"items":["#);
     for height in start..end {
+        if out.len() >= WALLET_SYNC_MAX_BYTES {
+            break;
+        }
         let info = reader
             .block_info(height)?
             .ok_or_else(|| ApiError::Internal(format!("no block at {height}")))?;
@@ -162,8 +222,8 @@ pub fn wallet_sync_data(
             .with_compressor(|c| reader.block_blob(height, c))??
             .ok_or_else(|| ApiError::Internal(format!("no block blob at {height}")))?;
         let block = decode_block(&blob)?;
-        let mut transactions = Vec::with_capacity(block.tx_hashes.len());
-        for (i, hash) in block.tx_hashes.iter().enumerate() {
+        let mut prefixes = Vec::with_capacity(block.tx_hashes.len());
+        for i in 0..block.tx_hashes.len() {
             let index = u32::try_from(i + 1)
                 .map_err(|_| ApiError::Internal("too many transactions".into()))?;
             let prefix = chain
@@ -171,38 +231,65 @@ pub fn wallet_sync_data(
                 .ok_or_else(|| {
                     ApiError::Internal(format!("no transaction {index} in block {height}"))
                 })?;
-            let prefix = decode_transaction_prefix(&prefix)?;
-            transactions.push(transaction_json(hash, &prefix));
+            prefixes.push(decode_transaction_prefix(&prefix)?);
         }
-        items.push(json!({
-            "coinbaseTX": coinbase_json(&block)?,
-            "transactions": transactions,
-            "blockHeight": height,
-            "blockHash": Hash(info.hash).to_string(),
-            "blockTimestamp": block.header.timestamp,
-        }));
+        let miner = &block.miner_tx.prefix;
+        let item = SyncBlock {
+            block_hash: Hex(info.hash),
+            block_height: height,
+            block_timestamp: block.header.timestamp,
+            coinbase_tx: SyncCoinbase {
+                hash: Hex(transaction_hash(&block.miner_tx)?.0),
+                outputs: SyncOutputs(&miner.outputs),
+                tx_public_key: Hex(pub_key_from_extra(&miner.extra)),
+                unlock_time: miner.unlock_time,
+            },
+            transactions: block
+                .tx_hashes
+                .iter()
+                .zip(&prefixes)
+                .map(|(hash, p)| SyncTransaction {
+                    hash: Hex(hash.0),
+                    inputs: SyncInputs(&p.inputs),
+                    outputs: SyncOutputs(&p.outputs),
+                    payment_id: payment_id_from_extra(&p.extra),
+                    tx_public_key: Hex(pub_key_from_extra(&p.extra)),
+                    unlock_time: p.unlock_time,
+                })
+                .collect(),
+        };
+        if height > start {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut out, &item).map_err(|e| ApiError::Internal(e.to_string()))?;
     }
-    Ok(Some(items))
+    out.extend_from_slice(br#"],"status":"OK"}"#);
+    Ok(Some(out))
 }
 
 /// Heights read from storage at once by [`global_indexes_for_range`].
 const INDEX_RANGE_CHUNK: u64 = 500;
 
-/// `Core::getGlobalIndexesForRange(start, end)` (end exclusive): every transaction of the
-/// blocks with its global output indexes, as the C++ map serialization
-/// `[{ "key": hash, "value": [indexes] }]`.
+/// `Core::getGlobalIndexesForRange(start, end)` (end exclusive): the whole answer,
+/// `{"indexes":[...],"status":"OK"}`, with every transaction of the blocks and its global
+/// output indexes as the C++ map serialization `[{ "key": hash, "value": [indexes] }]`, written
+/// straight into bytes like the `/getwalletsyncdata` answer.
 ///
 /// Memory: storage rows are read [`INDEX_RANGE_CHUNK`] heights at a time and only the block being
 /// answered is kept decoded (rows come in height order), instead of every block of the range (up to
 /// 10 000 decoded blocks before). One read snapshot serves the whole range, so the answer is the
 /// same.
-pub fn global_indexes_for_range(
-    chain: &Chain,
-    start: u64,
-    end: u64,
-) -> Result<Vec<Value>, ApiError> {
+pub fn global_indexes_for_range(chain: &Chain, start: u64, end: u64) -> Result<Vec<u8>, ApiError> {
+    /// One entry of the answer.
+    #[derive(Serialize)]
+    struct Entry<'a> {
+        key: Hex<32>,
+        value: &'a [u32],
+    }
     let reader = chain.reader()?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(16 * 1024);
+    out.extend_from_slice(br#"{"indexes":["#);
+    let mut first = true;
     let mut from = start;
     while from < end {
         let to = from.saturating_add(INDEX_RANGE_CHUNK).min(end);
@@ -230,11 +317,20 @@ pub fn global_indexes_for_range(
                     None => continue,
                 }
             };
-            let indexes: Vec<u64> = indexes.into_iter().map(u64::from).collect();
-            out.push(json!({ "key": hash.to_string(), "value": indexes }));
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            let entry = Entry {
+                key: Hex(hash.0),
+                value: &indexes,
+            };
+            serde_json::to_writer(&mut out, &entry)
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
         }
         from = to;
     }
+    out.extend_from_slice(br#"],"status":"OK"}"#);
     Ok(out)
 }
 
@@ -244,7 +340,7 @@ mod tests {
 
     #[test]
     fn tagged_outputs_carry_their_view_tag() {
-        use xkr_types::{PublicKey, TxOutput, TxOutputTarget};
+        use xkr_types::{PublicKey, TransactionPrefix, TxOutputTarget};
         let key = PublicKey([9u8; 32]);
         let prefix = TransactionPrefix {
             version: 2,
@@ -263,7 +359,7 @@ mod tests {
             ],
             ..TransactionPrefix::default()
         };
-        let out = outputs_json(&prefix);
+        let out = serde_json::to_value(SyncOutputs(&prefix.outputs)).expect("outputs");
         assert_eq!(out[0]["view_tag"], "0a");
         assert_eq!(out[0]["key"], key.to_string());
         assert_eq!(out[0]["amount"], 5);
