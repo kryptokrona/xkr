@@ -27,9 +27,14 @@ pub enum HexError {
     InvalidChar,
 }
 
+/// Lowercase hex of `bytes`, written in pieces of up to 64 bytes through a stack buffer (one
+/// `write_str` per piece instead of a formatted write per byte: node answers print many keys).
 fn write_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
-    for b in bytes {
-        write!(f, "{b:02x}")?;
+    let mut buf = [0u8; 128];
+    for chunk in bytes.chunks(64) {
+        let out = &mut buf[..chunk.len() * 2];
+        hex::encode_to_slice(chunk, out).map_err(|_| fmt::Error)?;
+        f.write_str(core::str::from_utf8(out).map_err(|_| fmt::Error)?)?;
     }
     Ok(())
 }

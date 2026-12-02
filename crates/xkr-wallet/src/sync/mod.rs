@@ -10,8 +10,9 @@
 //!   `/get_transactions_status` (`checkLockedTransactions`): those the node no longer knows are
 //!   cancelled and their inputs unlocked.
 //! * the **process task** scans the blocks off the wallet lock ([`process::scan_block`]),
-//!   fetches global indexes for blocks with own outputs (only for wallets that can spend, and
-//!   for whole ranges of [`process::GLOBAL_INDEXES_OBSCURITY`] blocks), and applies each block
+//!   fetches global indexes for blocks with own outputs (only for wallets that can spend; one
+//!   request for every block of the batch with own outputs, from the first to the last, in whole
+//!   ranges of [`process::GLOBAL_INDEXES_OBSCURITY`] blocks), and applies each block
 //!   under the lock ([`process::apply_block`]): new transactions and outputs, spends found
 //!   through key images, and rollback when the node's chain changed.
 //!
@@ -36,8 +37,9 @@ use crate::events::WalletEvent;
 use crate::wallet::Shared;
 use process::{Applied, Found};
 
-/// `Constants::MAXIMUM_SYNC_QUEUE_SIZE`: blocks waiting to be processed at most.
-pub const MAXIMUM_SYNC_QUEUE_SIZE: usize = 1000;
+/// Blocks waiting to be processed at most (C++ `Constants::MAXIMUM_SYNC_QUEUE_SIZE` is 1000):
+/// three answers of [`SyncConfig::block_count`] blocks, so fetching runs ahead of processing.
+pub const MAXIMUM_SYNC_QUEUE_SIZE: usize = 3000;
 
 /// Timing of the sync engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +48,8 @@ pub struct SyncConfig {
     pub poll_interval: Duration,
     /// How often `/info` is asked while syncing (C++ `Nigel`: 10 s).
     pub info_interval: Duration,
-    /// Blocks per `/getwalletsyncdata` request (the node sends at most 100).
+    /// Blocks per `/getwalletsyncdata` request. An xkrd node sends up to 1000 (fewer when the
+    /// blocks are large), a C++ node at most 100; the next request starts where an answer ends.
     pub block_count: u64,
     /// Blocks waiting to be processed at most.
     pub queue_blocks: usize,
@@ -57,7 +60,7 @@ impl Default for SyncConfig {
         Self {
             poll_interval: Duration::from_secs(5),
             info_interval: Duration::from_secs(10),
-            block_count: 100,
+            block_count: 1000,
             queue_blocks: MAXIMUM_SYNC_QUEUE_SIZE,
         }
     }
@@ -371,8 +374,25 @@ async fn check_locked_transactions<T: Transport>(shared: &Shared<T>) {
     }
 }
 
-/// Global indexes fetched during one batch, by range start.
-type IndexCache = HashMap<u64, HashMap<Hash, Vec<u64>>>;
+/// Global indexes fetched during one batch: the block range they cover (end exclusive) and the
+/// indexes by transaction hash.
+#[derive(Default)]
+struct IndexCache {
+    range: Option<(u64, u64)>,
+    indexes: HashMap<Hash, Vec<u64>>,
+}
+
+impl IndexCache {
+    fn clear(&mut self) {
+        self.range = None;
+        self.indexes.clear();
+    }
+
+    fn covers(&self, height: u64) -> bool {
+        self.range
+            .is_some_and(|(start, end)| (start..end).contains(&height))
+    }
+}
 
 /// The process task.
 async fn process_loop<T: Transport + 'static>(
@@ -380,7 +400,7 @@ async fn process_loop<T: Transport + 'static>(
     mut queue: mpsc::Receiver<Batch>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let mut cache = IndexCache::new();
+    let mut cache = IndexCache::default();
     loop {
         let batch = tokio::select! {
             batch = queue.recv() => match batch {
@@ -433,6 +453,31 @@ async fn process_batch<T: Transport + 'static>(
         };
         let mut items: VecDeque<(WalletBlock, Vec<Found>)> =
             blocks.into_iter().zip(found).collect();
+        if !is_view {
+            // One request for the indexes of every block with own outputs, instead of one per
+            // block: a wallet with many payments otherwise waits for a round trip every few
+            // blocks. The range starts and ends on whole obscurity ranges, as before.
+            let mut heights = items
+                .iter()
+                .filter(|(_, found)| !found.is_empty())
+                .map(|(block, _)| block.height);
+            if let Some(first) = heights.next() {
+                let last = heights.next_back().unwrap_or(first);
+                let range = (
+                    process::global_index_range(first).0,
+                    process::global_index_range(last).1,
+                );
+                if !cache
+                    .range
+                    .is_some_and(|(s, e)| s <= range.0 && range.1 <= e)
+                {
+                    // A failed prefetch is not fatal: the blocks fetch their own range below.
+                    if fetch_indexes(shared, range, cache).await.is_err() {
+                        cache.clear();
+                    }
+                }
+            }
+        }
         while let Some((block, mut found)) = items.pop_front() {
             if !is_view && !found.is_empty() {
                 let resolved =
@@ -500,23 +545,31 @@ async fn resolve_global_indexes<T: Transport + 'static>(
     found: &mut [Found],
     cache: &mut IndexCache,
 ) -> Result<(), String> {
-    let (start, end) = process::global_index_range(height);
     for attempt in 0..2 {
-        if attempt == 1 || !cache.contains_key(&start) {
-            let node = shared.node();
-            let indexes = node
-                .client
-                .global_indexes_for_range(start, end)
-                .await
-                .map_err(|e| e.to_string())?;
-            cache.insert(start, indexes);
+        if attempt == 1 || !cache.covers(height) {
+            fetch_indexes(shared, process::global_index_range(height), cache).await?;
         }
-        if cache
-            .get(&start)
-            .is_some_and(|indexes| process::assign_global_indexes(found, indexes))
-        {
+        if process::assign_global_indexes(found, &cache.indexes) {
             return Ok(());
         }
     }
     Err("a transaction or index is missing from the answer".to_owned())
+}
+
+/// Fetches the global indexes of the blocks in `range` (end exclusive) into `cache`, replacing
+/// what it held.
+async fn fetch_indexes<T: Transport + 'static>(
+    shared: &Shared<T>,
+    (start, end): (u64, u64),
+    cache: &mut IndexCache,
+) -> Result<(), String> {
+    let node = shared.node();
+    let indexes = node
+        .client
+        .global_indexes_for_range(start, end)
+        .await
+        .map_err(|e| e.to_string())?;
+    cache.range = Some((start, end));
+    cache.indexes = indexes;
+    Ok(())
 }

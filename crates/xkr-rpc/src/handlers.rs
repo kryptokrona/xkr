@@ -492,7 +492,7 @@ pub async fn get_wallet_sync_data(State(s): State<Arc<RpcState>>, body: Bytes) -
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
-    run(s, move |s| {
+    run_bytes(s, move |s| {
         let checkpoints: Vec<Hash> = req
             .block_hash_checkpoints
             .iter()
@@ -506,8 +506,8 @@ pub async fn get_wallet_sync_data(State(s): State<Arc<RpcState>>, body: Bytes) -
             req.start_timestamp,
             req.block_count,
         )? {
-            Some(items) => Ok(json!({ "status": STATUS_OK, "items": items })),
-            None => Ok(json!({ "status": "Failed to perform query", "items": [] })),
+            Some(body) => Ok(body),
+            None => Ok(br#"{"items":[],"status":"Failed to perform query"}"#.to_vec()),
         }
     })
     .await
@@ -532,12 +532,11 @@ pub async fn get_global_indexes_for_range(State(s): State<Arc<RpcState>>, body: 
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
-    run(s, move |s| {
+    run_bytes(s, move |s| {
         let end = req
             .end_height
             .min(req.start_height.saturating_add(MAX_INDEX_RANGE));
-        let indexes = wallet::global_indexes_for_range(&s.chain, req.start_height, end)?;
-        Ok(json!({ "status": STATUS_OK, "indexes": indexes }))
+        wallet::global_indexes_for_range(&s.chain, req.start_height, end)
     })
     .await
 }

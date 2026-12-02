@@ -193,8 +193,8 @@ pub struct WalletSyncRequest {
     pub start_height: u64,
     /// `startTimestamp` (0: none).
     pub start_timestamp: u64,
-    /// `blockCount` (at most 100 are returned). `None` leaves it out, as Nigel does; the node
-    /// then sends its default of 100.
+    /// `blockCount` (an xkrd node returns up to 1000, a C++ node at most 100). `None` leaves it
+    /// out, as Nigel does; the node then sends its default of 100.
     pub block_count: Option<u64>,
 }
 
